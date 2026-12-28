@@ -27,9 +27,11 @@ app.get('/test_api', (req, res) => {
 })
 
 app.get('/', (req, res) => {
-  res.send('Welcome to the GoodTogether Project API!')
+  res.send('Welcome to the GoodTogether Project Server!')
 })
 
 app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`)
 })
+
+export default app
