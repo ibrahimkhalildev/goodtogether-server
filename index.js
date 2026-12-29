@@ -6,6 +6,9 @@ import 'dotenv/config'
 const PORT = process.env.PORT || 5000
 const DB_NAME = process.env.DB_NAME || 'goodtogether'
 const EVENTS_COLLECTION = 'events'
+const JOINED_EVENTS_COLLECTION = 'joined_events'
+const VALID_JOIN_ROLES = new Set(['Volunteer', 'Donor', 'Support'])
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
 const app = express()
 app.use(cors({ origin: true, credentials: true }))
@@ -13,6 +16,7 @@ app.use(express.json())
 
 let client = null
 let clientPromise = null
+let joinedIndexPromise = null
 
 export async function connectToMongoDB () {
   if (!process.env.MONGO_URI) {
@@ -26,11 +30,11 @@ export async function connectToMongoDB () {
   if (!clientPromise) {
     clientPromise = client
       .connect()
-      .then((connectedClient) => {
+      .then(connectedClient => {
         console.log('Server successfully connected to MongoDB!')
         return connectedClient
       })
-      .catch((err) => {
+      .catch(err => {
         clientPromise = null
         throw err
       })
@@ -42,6 +46,28 @@ export async function connectToMongoDB () {
 async function getEventsCollection () {
   const connectedClient = await connectToMongoDB()
   return connectedClient.db(DB_NAME).collection(EVENTS_COLLECTION)
+}
+
+async function getJoinedEventsCollection () {
+  const connectedClient = await connectToMongoDB()
+  const collection = connectedClient
+    .db(DB_NAME)
+    .collection(JOINED_EVENTS_COLLECTION)
+
+  if (!joinedIndexPromise) {
+    joinedIndexPromise = collection
+      .createIndex(
+        { eventId: 1, userEmail: 1 },
+        { unique: true, name: 'unique_event_user_join' }
+      )
+      .catch(err => {
+        joinedIndexPromise = null
+        console.error('Failed to ensure joined_events index:', err)
+      })
+  }
+
+  await joinedIndexPromise
+  return collection
 }
 
 function isValidHttpUrl (value) {
@@ -80,19 +106,53 @@ function parseEventDate (value) {
   return Number.isNaN(parsed.getTime()) ? null : parsed
 }
 
+function isEventJoinClosed (eventDateValue) {
+  const parsed =
+    eventDateValue instanceof Date ? eventDateValue : new Date(eventDateValue)
+  if (Number.isNaN(parsed.getTime())) return true
+  // Keep registration open through the scheduled calendar day across timezones.
+  return parsed.getTime() + 24 * 60 * 60 * 1000 < Date.now()
+}
+
+function buildEventSnapshot (eventDoc) {
+  return {
+    _id: eventDoc._id,
+    title: eventDoc.title,
+    eventType: eventDoc.eventType,
+    eventDate: eventDoc.eventDate,
+    location: eventDoc.location,
+    thumbnailUrl: eventDoc.thumbnailUrl,
+    description: eventDoc.description,
+    creatorEmail: eventDoc.creatorEmail,
+    creatorName: eventDoc.creatorName ?? null,
+    creatorPhoto: eventDoc.creatorPhoto ?? null,
+    createdAt: eventDoc.createdAt ?? null
+  }
+}
+
 function validateAndNormalizeEvent (body) {
   const payload = body && typeof body === 'object' ? body : {}
 
   const title = String(payload.title ?? payload.eventTitle ?? '').trim()
-  const eventType = String(payload.eventType ?? payload.type ?? payload.category ?? '').trim()
+  const eventType = String(
+    payload.eventType ?? payload.type ?? payload.category ?? ''
+  ).trim()
   const rawDate = payload.eventDate ?? payload.date
   const location = String(payload.location ?? payload.venue ?? '').trim()
   const thumbnailUrl = String(
-    payload.thumbnailUrl ?? payload.thumbnail ?? payload.imageUrl ?? payload.image ?? ''
+    payload.thumbnailUrl ??
+      payload.thumbnail ??
+      payload.imageUrl ??
+      payload.image ??
+      ''
   ).trim()
-  const description = String(payload.description ?? payload.eventDescription ?? '').trim()
+  const description = String(
+    payload.description ?? payload.eventDescription ?? ''
+  ).trim()
   const organizer =
-    payload.organizer && typeof payload.organizer === 'object' ? payload.organizer : {}
+    payload.organizer && typeof payload.organizer === 'object'
+      ? payload.organizer
+      : {}
   const creatorEmail = String(
     payload.creatorEmail ??
       payload.organizerEmail ??
@@ -146,7 +206,7 @@ function validateAndNormalizeEvent (body) {
     errors.description = 'Event description cannot exceed 1500 characters.'
   }
 
-  if (!creatorEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(creatorEmail)) {
+  if (!creatorEmail || !EMAIL_REGEX.test(creatorEmail)) {
     errors.creatorEmail = 'A valid creator email is required.'
   }
 
@@ -166,6 +226,7 @@ function validateAndNormalizeEvent (body) {
       creatorEmail,
       creatorName: creatorName || null,
       creatorPhoto: creatorPhoto || null,
+      participantsCount: 0,
       createdAt: now,
       updatedAt: now
     }
@@ -173,19 +234,31 @@ function validateAndNormalizeEvent (body) {
 }
 
 function isValidObjectId (id) {
-  return typeof id === 'string' && /^[a-fA-F0-9]{24}$/.test(id) && ObjectId.isValid(id)
+  return (
+    typeof id === 'string' &&
+    /^[a-fA-F0-9]{24}$/.test(id) &&
+    ObjectId.isValid(id)
+  )
 }
 
 function hasAnyKey (obj, keys) {
-  return keys.some((key) => Object.prototype.hasOwnProperty.call(obj, key))
+  return keys.some(key => Object.prototype.hasOwnProperty.call(obj, key))
 }
 
-const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+function escapeRegex (value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function getQueryString (value) {
+  return typeof value === 'string' ? value.trim() : ''
+}
 
 function extractRequesterEmail (body, query) {
   const payload = body && typeof body === 'object' ? body : {}
   const organizer =
-    payload.organizer && typeof payload.organizer === 'object' ? payload.organizer : {}
+    payload.organizer && typeof payload.organizer === 'object'
+      ? payload.organizer
+      : {}
 
   const hasBodyEmail =
     hasAnyKey(payload, ['creatorEmail', 'organizerEmail', 'email']) ||
@@ -199,19 +272,41 @@ function extractRequesterEmail (body, query) {
   }
 
   const rawEmail = hasBodyEmail
-    ? payload.creatorEmail ?? payload.organizerEmail ?? organizer.email ?? payload.email
+    ? payload.creatorEmail ??
+      payload.organizerEmail ??
+      organizer.email ??
+      payload.email
     : queryEmail
 
   return {
     provided: true,
-    email: String(rawEmail ?? '').trim().toLowerCase()
+    email: String(rawEmail ?? '')
+      .trim()
+      .toLowerCase()
   }
+}
+
+function extractParticipantEmail (body, query) {
+  const payload = body && typeof body === 'object' ? body : {}
+  const userObj =
+    payload.user && typeof payload.user === 'object' ? payload.user : {}
+  const raw =
+    payload.userEmail ??
+    userObj.email ??
+    payload.email ??
+    getQueryString(query?.userEmail ?? query?.email)
+
+  return String(raw ?? '')
+    .trim()
+    .toLowerCase()
 }
 
 function validateAndNormalizeEventUpdate (body, { partial = false } = {}) {
   const payload = body && typeof body === 'object' ? body : {}
   const organizer =
-    payload.organizer && typeof payload.organizer === 'object' ? payload.organizer : {}
+    payload.organizer && typeof payload.organizer === 'object'
+      ? payload.organizer
+      : {}
 
   const updates = {}
   const errors = {}
@@ -257,9 +352,16 @@ function validateAndNormalizeEventUpdate (body, { partial = false } = {}) {
     }
   }
 
-  if (!partial || hasAnyKey(payload, ['thumbnailUrl', 'thumbnail', 'imageUrl', 'image'])) {
+  if (
+    !partial ||
+    hasAnyKey(payload, ['thumbnailUrl', 'thumbnail', 'imageUrl', 'image'])
+  ) {
     const thumbnailUrl = String(
-      payload.thumbnailUrl ?? payload.thumbnail ?? payload.imageUrl ?? payload.image ?? ''
+      payload.thumbnailUrl ??
+        payload.thumbnail ??
+        payload.imageUrl ??
+        payload.image ??
+        ''
     ).trim()
     if (!thumbnailUrl || !isValidHttpUrl(thumbnailUrl)) {
       errors.thumbnailUrl = 'A valid http(s) thumbnail image URL is required.'
@@ -292,7 +394,12 @@ function validateAndNormalizeEventUpdate (body, { partial = false } = {}) {
   }
 
   if (
-    hasAnyKey(payload, ['creatorPhoto', 'creatorImage', 'organizerPhoto', 'organizerImage']) ||
+    hasAnyKey(payload, [
+      'creatorPhoto',
+      'creatorImage',
+      'organizerPhoto',
+      'organizerImage'
+    ]) ||
     hasAnyKey(organizer, ['photo', 'image'])
   ) {
     const creatorPhoto = String(
@@ -317,14 +424,6 @@ function validateAndNormalizeEventUpdate (body, { partial = false } = {}) {
 
   updates.updatedAt = new Date()
   return { updates }
-}
-
-function escapeRegex (value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-function getQueryString (value) {
-  return typeof value === 'string' ? value.trim() : ''
 }
 
 function buildEventsFilter (query = {}) {
@@ -380,8 +479,8 @@ app.get('/events', async (req, res) => {
       sortParam === 'newest'
         ? { createdAt: -1 }
         : sortParam === 'date_desc'
-          ? { eventDate: -1, createdAt: -1 }
-          : { eventDate: 1, createdAt: -1 }
+        ? { eventDate: -1, createdAt: -1 }
+        : { eventDate: 1, createdAt: -1 }
 
     let cursor = eventsCollection.find(filter).sort(sort)
 
@@ -453,11 +552,17 @@ async function handleUpdateEvent (req, res, { partial }) {
     }
 
     const requester = extractRequesterEmail(req.body, req.query)
-    const { updates, errors, empty } = validateAndNormalizeEventUpdate(req.body, {
-      partial
-    })
+    const { updates, errors, empty } = validateAndNormalizeEventUpdate(
+      req.body,
+      {
+        partial
+      }
+    )
 
-    if (requester.provided && (!requester.email || !EMAIL_REGEX.test(requester.email))) {
+    if (
+      requester.provided &&
+      (!requester.email || !EMAIL_REGEX.test(requester.email))
+    ) {
       return res.status(400).json({
         success: false,
         message: 'Validation failed',
@@ -518,6 +623,22 @@ async function handleUpdateEvent (req, res, { partial }) {
       })
     }
 
+    // Keep embedded event snapshots in joined_events in sync.
+    const joinedCollection = await getJoinedEventsCollection()
+    await joinedCollection.updateMany(
+      { eventId: id },
+      {
+        $set: {
+          event: buildEventSnapshot(updatedEvent),
+          eventTitle: updatedEvent.title,
+          eventType: updatedEvent.eventType,
+          eventDate: updatedEvent.eventDate,
+          eventLocation: updatedEvent.location,
+          eventThumbnailUrl: updatedEvent.thumbnailUrl
+        }
+      }
+    )
+
     return res.status(200).json({
       success: true,
       message: 'Event updated successfully',
@@ -533,8 +654,12 @@ async function handleUpdateEvent (req, res, { partial }) {
   }
 }
 
-app.put('/events/:id', (req, res) => handleUpdateEvent(req, res, { partial: false }))
-app.patch('/events/:id', (req, res) => handleUpdateEvent(req, res, { partial: true }))
+app.put('/events/:id', (req, res) =>
+  handleUpdateEvent(req, res, { partial: false })
+)
+app.patch('/events/:id', (req, res) =>
+  handleUpdateEvent(req, res, { partial: true })
+)
 
 app.delete('/events/:id', async (req, res) => {
   try {
@@ -547,7 +672,10 @@ app.delete('/events/:id', async (req, res) => {
     }
 
     const requester = extractRequesterEmail(req.body, req.query)
-    if (requester.provided && (!requester.email || !EMAIL_REGEX.test(requester.email))) {
+    if (
+      requester.provided &&
+      (!requester.email || !EMAIL_REGEX.test(requester.email))
+    ) {
       return res.status(400).json({
         success: false,
         message: 'Validation failed',
@@ -587,6 +715,10 @@ app.delete('/events/:id', async (req, res) => {
         message: 'Event not found'
       })
     }
+
+    // Remove orphaned join records for the deleted event.
+    const joinedCollection = await getJoinedEventsCollection()
+    await joinedCollection.deleteMany({ eventId: id })
 
     return res.status(200).json({
       success: true,
@@ -636,6 +768,282 @@ app.post('/events', async (req, res) => {
   }
 })
 
+// ---------------------------------------------------------------------------
+// Join Event & Volunteer Roster Endpoints (MongoDB: joined_events)
+// ---------------------------------------------------------------------------
+
+app.post('/events/:id/join', async (req, res) => {
+  try {
+    const { id } = req.params
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid event ID'
+      })
+    }
+
+    const payload = req.body && typeof req.body === 'object' ? req.body : {}
+    const userObj =
+      payload.user && typeof payload.user === 'object' ? payload.user : {}
+    const userEmail = extractParticipantEmail(payload, req.query)
+    const userName = String(
+      payload.userName ?? userObj.name ?? payload.name ?? ''
+    ).trim()
+    const userPhotoURL = String(
+      payload.userPhotoURL ??
+        payload.userPhoto ??
+        userObj.photoURL ??
+        userObj.image ??
+        payload.photoURL ??
+        ''
+    ).trim()
+    const rawRole = String(payload.role ?? 'Volunteer').trim()
+    const role = VALID_JOIN_ROLES.has(rawRole) ? rawRole : 'Volunteer'
+
+    if (!userEmail || !EMAIL_REGEX.test(userEmail)) {
+      return res.status(400).json({
+        success: false,
+        message: 'A valid user email is required to join an event.'
+      })
+    }
+
+    const objectId = new ObjectId(id)
+    const eventsCollection = await getEventsCollection()
+    const existingEvent = await eventsCollection.findOne({ _id: objectId })
+
+    if (!existingEvent) {
+      return res.status(404).json({
+        success: false,
+        message: 'Event not found'
+      })
+    }
+
+    if (isEventJoinClosed(existingEvent.eventDate)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Registration is closed because this event has already passed.'
+      })
+    }
+
+    const joinedCollection = await getJoinedEventsCollection()
+    const existingJoin = await joinedCollection.findOne({
+      eventId: id,
+      userEmail
+    })
+
+    if (existingJoin) {
+      return res.status(409).json({
+        success: false,
+        message: 'You have already joined this event.'
+      })
+    }
+
+    const now = new Date()
+    const joinDocument = {
+      eventId: id,
+      eventObjectId: objectId,
+      event: buildEventSnapshot(existingEvent),
+      eventTitle: existingEvent.title,
+      eventType: existingEvent.eventType,
+      eventDate: existingEvent.eventDate,
+      eventLocation: existingEvent.location,
+      eventThumbnailUrl: existingEvent.thumbnailUrl,
+      userEmail,
+      userName: userName || 'Community Volunteer',
+      userPhotoURL: userPhotoURL || null,
+      role,
+      joinedAt: now
+    }
+
+    let insertResult
+    try {
+      insertResult = await joinedCollection.insertOne(joinDocument)
+    } catch (err) {
+      if (err?.code === 11000) {
+        return res.status(409).json({
+          success: false,
+          message: 'You have already joined this event.'
+        })
+      }
+      throw err
+    }
+
+    const participantsCount = await joinedCollection.countDocuments({
+      eventId: id
+    })
+    const updatedEvent = await eventsCollection.findOneAndUpdate(
+      { _id: objectId },
+      { $set: { participantsCount } },
+      { returnDocument: 'after' }
+    )
+
+    return res.status(201).json({
+      success: true,
+      message: 'Successfully joined the event',
+      insertedId: insertResult.insertedId,
+      join: {
+        _id: insertResult.insertedId,
+        ...joinDocument
+      },
+      event: updatedEvent ?? { ...existingEvent, participantsCount }
+    })
+  } catch (err) {
+    console.error('Error joining event:', err)
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to join event'
+    })
+  }
+})
+
+app.delete('/events/:id/join', async (req, res) => {
+  try {
+    const { id } = req.params
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid event ID'
+      })
+    }
+
+    const userEmail = extractParticipantEmail(req.body, req.query)
+    if (!userEmail || !EMAIL_REGEX.test(userEmail)) {
+      return res.status(400).json({
+        success: false,
+        message: 'A valid user email is required to cancel participation.'
+      })
+    }
+
+    const joinedCollection = await getJoinedEventsCollection()
+    const deleteResult = await joinedCollection.deleteOne({
+      eventId: id,
+      userEmail
+    })
+
+    if (deleteResult.deletedCount === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'You have not joined this event.'
+      })
+    }
+
+    const participantsCount = await joinedCollection.countDocuments({
+      eventId: id
+    })
+    const eventsCollection = await getEventsCollection()
+    const updatedEvent = await eventsCollection.findOneAndUpdate(
+      { _id: new ObjectId(id) },
+      { $set: { participantsCount } },
+      { returnDocument: 'after' }
+    )
+
+    return res.status(200).json({
+      success: true,
+      message: 'Participation cancelled successfully',
+      deletedCount: deleteResult.deletedCount,
+      participantsCount,
+      event: updatedEvent
+    })
+  } catch (err) {
+    console.error('Error leaving event:', err)
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to cancel participation'
+    })
+  }
+})
+
+app.get('/events/:id/participants', async (req, res) => {
+  try {
+    const { id } = req.params
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid event ID'
+      })
+    }
+
+    const joinedCollection = await getJoinedEventsCollection()
+    const participants = await joinedCollection
+      .find({ eventId: id })
+      .sort({ joinedAt: -1 })
+      .toArray()
+
+    return res.status(200).json({
+      success: true,
+      count: participants.length,
+      participants
+    })
+  } catch (err) {
+    console.error('Error fetching event participants:', err)
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to fetch event participants'
+    })
+  }
+})
+
+app.get('/joined-events', async (req, res) => {
+  try {
+    const userEmail = getQueryString(
+      req.query.userEmail ?? req.query.email
+    ).toLowerCase()
+    const eventId = getQueryString(req.query.eventId)
+
+    const filter = {}
+    if (userEmail) {
+      filter.userEmail = userEmail
+    }
+    if (eventId) {
+      if (!isValidObjectId(eventId)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid event ID'
+        })
+      }
+      filter.eventId = eventId
+    }
+
+    const joinedCollection = await getJoinedEventsCollection()
+    const sort = eventId ? { joinedAt: -1 } : { eventDate: 1, joinedAt: -1 }
+
+    const records = await joinedCollection.find(filter).sort(sort).toArray()
+
+    // Hydrate each join record with the latest event document (including live participantsCount).
+    const eventIds = [
+      ...new Set(
+        records.map(item => item.eventId).filter(id => isValidObjectId(id))
+      )
+    ]
+
+    let eventsById = new Map()
+    if (eventIds.length > 0) {
+      const eventsCollection = await getEventsCollection()
+      const liveEvents = await eventsCollection
+        .find({ _id: { $in: eventIds.map(id => new ObjectId(id)) } })
+        .toArray()
+      eventsById = new Map(liveEvents.map(ev => [String(ev._id), ev]))
+    }
+
+    const joinedEvents = records.map(record => ({
+      ...record,
+      event: eventsById.get(record.eventId) ?? record.event ?? null
+    }))
+
+    return res.status(200).json({
+      success: true,
+      count: joinedEvents.length,
+      joinedEvents
+    })
+  } catch (err) {
+    console.error('Error fetching joined events:', err)
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to fetch joined events'
+    })
+  }
+})
+
 app.get('/', (req, res) => {
   res.send('Welcome to the GoodTogether Project Server!')
 })
@@ -651,7 +1059,7 @@ app.use((err, req, res, next) => {
 })
 
 if (!process.env.VERCEL) {
-  connectToMongoDB().catch((err) => {
+  connectToMongoDB().catch(err => {
     console.error('Initial MongoDB connection failed:', err.message)
   })
 
