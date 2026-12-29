@@ -1,6 +1,6 @@
 import express from 'express'
 import cors from 'cors'
-import { MongoClient } from 'mongodb'
+import { MongoClient, ObjectId } from 'mongodb'
 import 'dotenv/config'
 
 const PORT = process.env.PORT || 5000
@@ -172,8 +172,127 @@ function validateAndNormalizeEvent (body) {
   }
 }
 
+function escapeRegex (value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function getQueryString (value) {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+function buildEventsFilter (query = {}) {
+  const filter = {}
+
+  const eventType = getQueryString(query.eventType ?? query.type)
+  if (eventType && eventType.toLowerCase() !== 'all') {
+    filter.eventType = { $regex: `^${escapeRegex(eventType)}$`, $options: 'i' }
+  }
+
+  const creatorEmail = getQueryString(
+    query.creatorEmail ?? query.organizerEmail ?? query.email
+  ).toLowerCase()
+  if (creatorEmail) {
+    filter.creatorEmail = creatorEmail
+  }
+
+  const location = getQueryString(query.location)
+  if (location) {
+    filter.location = { $regex: escapeRegex(location), $options: 'i' }
+  }
+
+  const search = getQueryString(query.search ?? query.q)
+  if (search) {
+    const pattern = { $regex: escapeRegex(search), $options: 'i' }
+    filter.$or = [
+      { title: pattern },
+      { location: pattern },
+      { description: pattern },
+      { eventType: pattern }
+    ]
+  }
+
+  const upcoming = getQueryString(query.upcoming).toLowerCase()
+  if (upcoming === 'true') {
+    filter.eventDate = { $gte: new Date() }
+  }
+
+  return filter
+}
+
 app.get('/test_api', (req, res) => {
   res.json({ message: 'API is working!' })
+})
+
+app.get('/events', async (req, res) => {
+  try {
+    const eventsCollection = await getEventsCollection()
+    const filter = buildEventsFilter(req.query)
+
+    const sortParam = getQueryString(req.query.sort).toLowerCase()
+    const sort =
+      sortParam === 'newest'
+        ? { createdAt: -1 }
+        : sortParam === 'date_desc'
+          ? { eventDate: -1, createdAt: -1 }
+          : { eventDate: 1, createdAt: -1 }
+
+    let cursor = eventsCollection.find(filter).sort(sort)
+
+    const limitParam = getQueryString(req.query.limit)
+    if (limitParam) {
+      const parsedLimit = Number.parseInt(limitParam, 10)
+      if (!Number.isNaN(parsedLimit) && parsedLimit > 0) {
+        cursor = cursor.limit(Math.min(parsedLimit, 100))
+      }
+    }
+
+    const events = await cursor.toArray()
+
+    return res.status(200).json({
+      success: true,
+      count: events.length,
+      events
+    })
+  } catch (err) {
+    console.error('Error fetching events:', err)
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to fetch events'
+    })
+  }
+})
+
+app.get('/events/:id', async (req, res) => {
+  try {
+    const { id } = req.params
+    if (!/^[a-fA-F0-9]{24}$/.test(id) || !ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid event ID'
+      })
+    }
+
+    const eventsCollection = await getEventsCollection()
+    const event = await eventsCollection.findOne({ _id: new ObjectId(id) })
+
+    if (!event) {
+      return res.status(404).json({
+        success: false,
+        message: 'Event not found'
+      })
+    }
+
+    return res.status(200).json({
+      success: true,
+      event
+    })
+  } catch (err) {
+    console.error('Error fetching event by ID:', err)
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to fetch event'
+    })
+  }
 })
 
 app.post('/events', async (req, res) => {
