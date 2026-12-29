@@ -1,22 +1,57 @@
 import express from 'express'
 import cors from 'cors'
 import { MongoClient, ObjectId } from 'mongodb'
+import { createLocalJWKSet, createRemoteJWKSet, jwtVerify } from 'jose'
 import 'dotenv/config'
 
 const PORT = process.env.PORT || 5000
 const DB_NAME = process.env.DB_NAME || 'goodtogether'
+const AUTH_DB_NAME = process.env.AUTH_DB_NAME || DB_NAME
 const EVENTS_COLLECTION = 'events'
 const JOINED_EVENTS_COLLECTION = 'joined_events'
+const JWKS_COLLECTION = 'jwks'
 const VALID_JOIN_ROLES = new Set(['Volunteer', 'Donor', 'Support'])
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
+const DEFAULT_CLIENT_URL = 'https://goodtogether-uppercodes.vercel.app'
+const CLIENT_URL = (process.env.CLIENT_URL || DEFAULT_CLIENT_URL).replace(
+  /\/+$/,
+  ''
+)
+
+const ALLOWED_JWT_ISSUERS = Array.from(
+  new Set(
+    [
+      CLIENT_URL,
+      DEFAULT_CLIENT_URL,
+      'http://localhost:3000',
+      ...(process.env.JWT_ISSUERS
+        ? process.env.JWT_ISSUERS.split(',').map(v =>
+            v.trim().replace(/\/+$/, '')
+          )
+        : [])
+    ].filter(Boolean)
+  )
+)
+
+const JWKS_CACHE_TTL_MS = 5 * 60 * 1000
+const JWKS_GRACE_PERIOD_MS = 30 * 24 * 60 * 60 * 1000
+
 const app = express()
-app.use(cors({ origin: true, credentials: true }))
+app.use(
+  cors({
+    origin: true,
+    credentials: true,
+    allowedHeaders: ['Content-Type', 'Authorization']
+  })
+)
 app.use(express.json())
 
 let client = null
 let clientPromise = null
 let joinedIndexPromise = null
+let localJwksCache = { jwks: null, fetchedAt: 0 }
+let remoteJwks = null
 
 export async function connectToMongoDB () {
   if (!process.env.MONGO_URI) {
@@ -69,6 +104,182 @@ async function getJoinedEventsCollection () {
   await joinedIndexPromise
   return collection
 }
+
+// ---------------------------------------------------------------------------
+// Better Auth JWT Verification (MongoDB JWKS + Remote JWKS Fallback)
+// ---------------------------------------------------------------------------
+
+function resolveJwkAlgorithm (doc, parsedKey) {
+  if (doc.alg) return doc.alg
+  if (parsedKey.kty === 'RSA') return 'RS256'
+  if (parsedKey.crv === 'Ed25519') return 'EdDSA'
+  if (parsedKey.crv === 'P-256') return 'ES256'
+  if (parsedKey.crv === 'P-521') return 'ES512'
+  return 'RS256'
+}
+
+async function getMongoJwks ({ forceRefresh = false } = {}) {
+  const now = Date.now()
+  if (
+    !forceRefresh &&
+    localJwksCache.jwks &&
+    now - localJwksCache.fetchedAt < JWKS_CACHE_TTL_MS
+  ) {
+    return localJwksCache.jwks
+  }
+
+  try {
+    const connectedClient = await connectToMongoDB()
+    const docs = await connectedClient
+      .db(AUTH_DB_NAME)
+      .collection(JWKS_COLLECTION)
+      .find({})
+      .toArray()
+
+    const keys = []
+    for (const doc of docs) {
+      if (!doc?.publicKey) continue
+      if (doc.expiresAt) {
+        const expMs = new Date(doc.expiresAt).getTime()
+        if (!Number.isNaN(expMs) && expMs + JWKS_GRACE_PERIOD_MS <= now) {
+          continue
+        }
+      }
+
+      try {
+        const parsedKey =
+          typeof doc.publicKey === 'string'
+            ? JSON.parse(doc.publicKey)
+            : doc.publicKey
+        const kid = String(doc.id ?? doc._id ?? '').trim()
+        if (!kid || !parsedKey || typeof parsedKey !== 'object') continue
+
+        keys.push({
+          ...parsedKey,
+          alg: resolveJwkAlgorithm(doc, parsedKey),
+          kid
+        })
+      } catch {
+        // Skip malformed JWK entries.
+      }
+    }
+
+    if (keys.length === 0) {
+      localJwksCache = { jwks: null, fetchedAt: now }
+      return null
+    }
+
+    const jwks = createLocalJWKSet({ keys })
+    localJwksCache = { jwks, fetchedAt: now }
+    return jwks
+  } catch (err) {
+    console.error('Failed to load JWKS from MongoDB:', err.message)
+    return null
+  }
+}
+
+function getRemoteJwks () {
+  if (!remoteJwks) {
+    remoteJwks = createRemoteJWKSet(new URL(`${CLIENT_URL}/api/auth/jwks`))
+  }
+  return remoteJwks
+}
+
+async function verifyJwtWithFallback (token) {
+  const verifyOptions = {
+    issuer: ALLOWED_JWT_ISSUERS
+  }
+
+  // 1. Primary: verify against MongoDB `jwks` collection (works for both localhost & Vercel).
+  const cachedJwks = await getMongoJwks({ forceRefresh: false })
+  if (cachedJwks) {
+    try {
+      return await jwtVerify(token, cachedJwks, verifyOptions)
+    } catch (err) {
+      if (err?.code === 'ERR_JWKS_NO_MATCHING_KEY') {
+        const refreshedJwks = await getMongoJwks({ forceRefresh: true })
+        if (refreshedJwks) {
+          try {
+            return await jwtVerify(token, refreshedJwks, verifyOptions)
+          } catch (retryErr) {
+            if (retryErr?.code !== 'ERR_JWKS_NO_MATCHING_KEY') {
+              throw retryErr
+            }
+          }
+        }
+      } else {
+        throw err
+      }
+    }
+  } else {
+    const freshJwks = await getMongoJwks({ forceRefresh: true })
+    if (freshJwks) {
+      try {
+        return await jwtVerify(token, freshJwks, verifyOptions)
+      } catch (err) {
+        if (err?.code !== 'ERR_JWKS_NO_MATCHING_KEY') {
+          throw err
+        }
+      }
+    }
+  }
+
+  // 2. Fallback: verify via Better Auth remote JWKS endpoint (`${CLIENT_URL}/api/auth/jwks`).
+  return jwtVerify(token, getRemoteJwks(), verifyOptions)
+}
+
+async function verifyBetterAuthJwt (req, res, next) {
+  const authHeader = String(req.headers.authorization || '').trim()
+  if (!authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({
+      success: false,
+      message: 'Authentication required. Missing Bearer token.'
+    })
+  }
+
+  const token = authHeader.slice(7).trim()
+  if (!token) {
+    return res.status(401).json({
+      success: false,
+      message: 'Authentication required. Empty Bearer token.'
+    })
+  }
+
+  try {
+    const { payload } = await verifyJwtWithFallback(token)
+    const email = String(payload.email ?? '')
+      .trim()
+      .toLowerCase()
+
+    if (!email || !EMAIL_REGEX.test(email)) {
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid authentication token payload.'
+      })
+    }
+
+    req.authUser = {
+      id: String(payload.id ?? payload.sub ?? '').trim(),
+      email,
+      name: String(payload.name ?? '').trim(),
+      image: typeof payload.image === 'string' ? payload.image.trim() : ''
+    }
+
+    return next()
+  } catch (err) {
+    const expired = err?.code === 'ERR_JWT_EXPIRED'
+    return res.status(401).json({
+      success: false,
+      message: expired
+        ? 'Your session token has expired. Please sign in again.'
+        : 'Invalid authentication token.'
+    })
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers & Validation
+// ---------------------------------------------------------------------------
 
 function isValidHttpUrl (value) {
   try {
@@ -130,7 +341,7 @@ function buildEventSnapshot (eventDoc) {
   }
 }
 
-function validateAndNormalizeEvent (body) {
+function validateAndNormalizeEvent (body, authUser) {
   const payload = body && typeof body === 'object' ? body : {}
 
   const title = String(payload.title ?? payload.eventTitle ?? '').trim()
@@ -153,25 +364,34 @@ function validateAndNormalizeEvent (body) {
     payload.organizer && typeof payload.organizer === 'object'
       ? payload.organizer
       : {}
-  const creatorEmail = String(
-    payload.creatorEmail ??
-      payload.organizerEmail ??
-      organizer.email ??
-      payload.email ??
-      ''
+  const creatorEmail = (
+    authUser?.email ||
+    String(
+      payload.creatorEmail ??
+        payload.organizerEmail ??
+        organizer.email ??
+        payload.email ??
+        ''
+    )
   )
     .trim()
     .toLowerCase()
   const creatorName = String(
-    payload.creatorName ?? payload.organizerName ?? organizer.name ?? ''
+    payload.creatorName ??
+      payload.organizerName ??
+      organizer.name ??
+      authUser?.name ??
+      ''
   ).trim()
   const creatorPhoto = String(
     payload.creatorPhoto ??
+      payload.creatorPhotoURL ??
       payload.creatorImage ??
       payload.organizerPhoto ??
       payload.organizerImage ??
       organizer.photo ??
       organizer.image ??
+      authUser?.image ??
       ''
   ).trim()
 
@@ -396,6 +616,7 @@ function validateAndNormalizeEventUpdate (body, { partial = false } = {}) {
   if (
     hasAnyKey(payload, [
       'creatorPhoto',
+      'creatorPhotoURL',
       'creatorImage',
       'organizerPhoto',
       'organizerImage'
@@ -404,6 +625,7 @@ function validateAndNormalizeEventUpdate (body, { partial = false } = {}) {
   ) {
     const creatorPhoto = String(
       payload.creatorPhoto ??
+        payload.creatorPhotoURL ??
         payload.creatorImage ??
         payload.organizerPhoto ??
         payload.organizerImage ??
@@ -464,6 +686,10 @@ function buildEventsFilter (query = {}) {
 
   return filter
 }
+
+// ---------------------------------------------------------------------------
+// Public Routes
+// ---------------------------------------------------------------------------
 
 app.get('/test_api', (req, res) => {
   res.json({ message: 'API is working!' })
@@ -541,6 +767,87 @@ app.get('/events/:id', async (req, res) => {
   }
 })
 
+app.get('/events/:id/participants', async (req, res) => {
+  try {
+    const { id } = req.params
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid event ID'
+      })
+    }
+
+    const joinedCollection = await getJoinedEventsCollection()
+    const participants = await joinedCollection
+      .find({ eventId: id })
+      .sort({ joinedAt: -1 })
+      .toArray()
+
+    return res.status(200).json({
+      success: true,
+      count: participants.length,
+      participants
+    })
+  } catch (err) {
+    console.error('Error fetching event participants:', err)
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to fetch event participants'
+    })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Protected Event CRUD Routes (JWT Required)
+// ---------------------------------------------------------------------------
+
+app.post('/events', verifyBetterAuthJwt, async (req, res) => {
+  try {
+    const authEmail = req.authUser.email
+    const requester = extractRequesterEmail(req.body, req.query)
+
+    if (
+      requester.provided &&
+      requester.email &&
+      requester.email !== authEmail
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: 'You cannot create an event on behalf of another account.'
+      })
+    }
+
+    const { event, errors } = validateAndNormalizeEvent(req.body, req.authUser)
+
+    if (errors) {
+      return res.status(400).json({
+        success: false,
+        message: 'Validation failed',
+        errors
+      })
+    }
+
+    const eventsCollection = await getEventsCollection()
+    const result = await eventsCollection.insertOne(event)
+
+    return res.status(201).json({
+      success: true,
+      message: 'Event created successfully',
+      insertedId: result.insertedId,
+      event: {
+        _id: result.insertedId,
+        ...event
+      }
+    })
+  } catch (err) {
+    console.error('Error creating event:', err)
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to create event'
+    })
+  }
+})
+
 async function handleUpdateEvent (req, res, { partial }) {
   try {
     const { id } = req.params
@@ -551,25 +858,21 @@ async function handleUpdateEvent (req, res, { partial }) {
       })
     }
 
+    const authEmail = req.authUser.email
     const requester = extractRequesterEmail(req.body, req.query)
     const { updates, errors, empty } = validateAndNormalizeEventUpdate(
       req.body,
-      {
-        partial
-      }
+      { partial }
     )
 
     if (
       requester.provided &&
-      (!requester.email || !EMAIL_REGEX.test(requester.email))
+      requester.email &&
+      requester.email !== authEmail
     ) {
-      return res.status(400).json({
+      return res.status(403).json({
         success: false,
-        message: 'Validation failed',
-        errors: {
-          ...(errors || {}),
-          creatorEmail: 'A valid creator email is required.'
-        }
+        message: 'You are not authorized to update this event'
       })
     }
 
@@ -599,19 +902,18 @@ async function handleUpdateEvent (req, res, { partial }) {
       })
     }
 
-    if (requester.provided && existingEvent.creatorEmail !== requester.email) {
+    const ownerEmail = String(existingEvent.creatorEmail || '')
+      .trim()
+      .toLowerCase()
+    if (ownerEmail !== authEmail) {
       return res.status(403).json({
         success: false,
         message: 'You are not authorized to update this event'
       })
     }
 
-    const updateFilter = requester.provided
-      ? { _id: objectId, creatorEmail: requester.email }
-      : { _id: objectId }
-
     const updatedEvent = await eventsCollection.findOneAndUpdate(
-      updateFilter,
+      { _id: objectId, creatorEmail: existingEvent.creatorEmail },
       { $set: updates },
       { returnDocument: 'after' }
     )
@@ -654,14 +956,14 @@ async function handleUpdateEvent (req, res, { partial }) {
   }
 }
 
-app.put('/events/:id', (req, res) =>
+app.put('/events/:id', verifyBetterAuthJwt, (req, res) =>
   handleUpdateEvent(req, res, { partial: false })
 )
-app.patch('/events/:id', (req, res) =>
+app.patch('/events/:id', verifyBetterAuthJwt, (req, res) =>
   handleUpdateEvent(req, res, { partial: true })
 )
 
-app.delete('/events/:id', async (req, res) => {
+app.delete('/events/:id', verifyBetterAuthJwt, async (req, res) => {
   try {
     const { id } = req.params
     if (!isValidObjectId(id)) {
@@ -671,17 +973,16 @@ app.delete('/events/:id', async (req, res) => {
       })
     }
 
+    const authEmail = req.authUser.email
     const requester = extractRequesterEmail(req.body, req.query)
     if (
       requester.provided &&
-      (!requester.email || !EMAIL_REGEX.test(requester.email))
+      requester.email &&
+      requester.email !== authEmail
     ) {
-      return res.status(400).json({
+      return res.status(403).json({
         success: false,
-        message: 'Validation failed',
-        errors: {
-          creatorEmail: 'A valid creator email is required.'
-        }
+        message: 'You are not authorized to delete this event'
       })
     }
 
@@ -696,18 +997,20 @@ app.delete('/events/:id', async (req, res) => {
       })
     }
 
-    if (requester.provided && existingEvent.creatorEmail !== requester.email) {
+    const ownerEmail = String(existingEvent.creatorEmail || '')
+      .trim()
+      .toLowerCase()
+    if (ownerEmail !== authEmail) {
       return res.status(403).json({
         success: false,
         message: 'You are not authorized to delete this event'
       })
     }
 
-    const deleteFilter = requester.provided
-      ? { _id: objectId, creatorEmail: requester.email }
-      : { _id: objectId }
-
-    const result = await eventsCollection.deleteOne(deleteFilter)
+    const result = await eventsCollection.deleteOne({
+      _id: objectId,
+      creatorEmail: existingEvent.creatorEmail
+    })
 
     if (result.deletedCount === 0) {
       return res.status(404).json({
@@ -735,44 +1038,11 @@ app.delete('/events/:id', async (req, res) => {
   }
 })
 
-app.post('/events', async (req, res) => {
-  try {
-    const { event, errors } = validateAndNormalizeEvent(req.body)
-
-    if (errors) {
-      return res.status(400).json({
-        success: false,
-        message: 'Validation failed',
-        errors
-      })
-    }
-
-    const eventsCollection = await getEventsCollection()
-    const result = await eventsCollection.insertOne(event)
-
-    return res.status(201).json({
-      success: true,
-      message: 'Event created successfully',
-      insertedId: result.insertedId,
-      event: {
-        _id: result.insertedId,
-        ...event
-      }
-    })
-  } catch (err) {
-    console.error('Error creating event:', err)
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to create event'
-    })
-  }
-})
-
 // ---------------------------------------------------------------------------
-// Join Event & Volunteer Roster Endpoints (MongoDB: joined_events)
+// Protected Join Event & User Joined Events Endpoints (JWT Required)
 // ---------------------------------------------------------------------------
 
-app.post('/events/:id/join', async (req, res) => {
+app.post('/events/:id/join', verifyBetterAuthJwt, async (req, res) => {
   try {
     const { id } = req.params
     if (!isValidObjectId(id)) {
@@ -785,9 +1055,22 @@ app.post('/events/:id/join', async (req, res) => {
     const payload = req.body && typeof req.body === 'object' ? req.body : {}
     const userObj =
       payload.user && typeof payload.user === 'object' ? payload.user : {}
-    const userEmail = extractParticipantEmail(payload, req.query)
+    const requestedEmail = extractParticipantEmail(payload, req.query)
+    const userEmail = req.authUser.email
+
+    if (requestedEmail && requestedEmail !== userEmail) {
+      return res.status(403).json({
+        success: false,
+        message: 'You can only join an event with your own account.'
+      })
+    }
+
     const userName = String(
-      payload.userName ?? userObj.name ?? payload.name ?? ''
+      payload.userName ??
+        userObj.name ??
+        payload.name ??
+        req.authUser.name ??
+        ''
     ).trim()
     const userPhotoURL = String(
       payload.userPhotoURL ??
@@ -795,17 +1078,11 @@ app.post('/events/:id/join', async (req, res) => {
         userObj.photoURL ??
         userObj.image ??
         payload.photoURL ??
+        req.authUser.image ??
         ''
     ).trim()
     const rawRole = String(payload.role ?? 'Volunteer').trim()
     const role = VALID_JOIN_ROLES.has(rawRole) ? rawRole : 'Volunteer'
-
-    if (!userEmail || !EMAIL_REGEX.test(userEmail)) {
-      return res.status(400).json({
-        success: false,
-        message: 'A valid user email is required to join an event.'
-      })
-    }
 
     const objectId = new ObjectId(id)
     const eventsCollection = await getEventsCollection()
@@ -896,7 +1173,7 @@ app.post('/events/:id/join', async (req, res) => {
   }
 })
 
-app.delete('/events/:id/join', async (req, res) => {
+app.delete('/events/:id/join', verifyBetterAuthJwt, async (req, res) => {
   try {
     const { id } = req.params
     if (!isValidObjectId(id)) {
@@ -906,11 +1183,13 @@ app.delete('/events/:id/join', async (req, res) => {
       })
     }
 
-    const userEmail = extractParticipantEmail(req.body, req.query)
-    if (!userEmail || !EMAIL_REGEX.test(userEmail)) {
-      return res.status(400).json({
+    const requestedEmail = extractParticipantEmail(req.body, req.query)
+    const userEmail = req.authUser.email
+
+    if (requestedEmail && requestedEmail !== userEmail) {
+      return res.status(403).json({
         success: false,
-        message: 'A valid user email is required to cancel participation.'
+        message: 'You can only cancel your own event participation.'
       })
     }
 
@@ -953,47 +1232,23 @@ app.delete('/events/:id/join', async (req, res) => {
   }
 })
 
-app.get('/events/:id/participants', async (req, res) => {
+app.get('/joined-events', verifyBetterAuthJwt, async (req, res) => {
   try {
-    const { id } = req.params
-    if (!isValidObjectId(id)) {
-      return res.status(400).json({
+    const requestedEmail = getQueryString(
+      req.query.userEmail ?? req.query.email
+    ).toLowerCase()
+    const userEmail = req.authUser.email
+
+    if (requestedEmail && requestedEmail !== userEmail) {
+      return res.status(403).json({
         success: false,
-        message: 'Invalid event ID'
+        message: 'You can only view your own joined events.'
       })
     }
 
-    const joinedCollection = await getJoinedEventsCollection()
-    const participants = await joinedCollection
-      .find({ eventId: id })
-      .sort({ joinedAt: -1 })
-      .toArray()
-
-    return res.status(200).json({
-      success: true,
-      count: participants.length,
-      participants
-    })
-  } catch (err) {
-    console.error('Error fetching event participants:', err)
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to fetch event participants'
-    })
-  }
-})
-
-app.get('/joined-events', async (req, res) => {
-  try {
-    const userEmail = getQueryString(
-      req.query.userEmail ?? req.query.email
-    ).toLowerCase()
     const eventId = getQueryString(req.query.eventId)
+    const filter = { userEmail }
 
-    const filter = {}
-    if (userEmail) {
-      filter.userEmail = userEmail
-    }
     if (eventId) {
       if (!isValidObjectId(eventId)) {
         return res.status(400).json({
