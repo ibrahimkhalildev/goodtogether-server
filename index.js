@@ -172,6 +172,153 @@ function validateAndNormalizeEvent (body) {
   }
 }
 
+function isValidObjectId (id) {
+  return typeof id === 'string' && /^[a-fA-F0-9]{24}$/.test(id) && ObjectId.isValid(id)
+}
+
+function hasAnyKey (obj, keys) {
+  return keys.some((key) => Object.prototype.hasOwnProperty.call(obj, key))
+}
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+function extractRequesterEmail (body, query) {
+  const payload = body && typeof body === 'object' ? body : {}
+  const organizer =
+    payload.organizer && typeof payload.organizer === 'object' ? payload.organizer : {}
+
+  const hasBodyEmail =
+    hasAnyKey(payload, ['creatorEmail', 'organizerEmail', 'email']) ||
+    hasAnyKey(organizer, ['email'])
+  const queryEmail = getQueryString(
+    query?.creatorEmail ?? query?.organizerEmail ?? query?.email
+  )
+
+  if (!hasBodyEmail && !queryEmail) {
+    return { provided: false, email: '' }
+  }
+
+  const rawEmail = hasBodyEmail
+    ? payload.creatorEmail ?? payload.organizerEmail ?? organizer.email ?? payload.email
+    : queryEmail
+
+  return {
+    provided: true,
+    email: String(rawEmail ?? '').trim().toLowerCase()
+  }
+}
+
+function validateAndNormalizeEventUpdate (body, { partial = false } = {}) {
+  const payload = body && typeof body === 'object' ? body : {}
+  const organizer =
+    payload.organizer && typeof payload.organizer === 'object' ? payload.organizer : {}
+
+  const updates = {}
+  const errors = {}
+
+  if (!partial || hasAnyKey(payload, ['title', 'eventTitle'])) {
+    const title = String(payload.title ?? payload.eventTitle ?? '').trim()
+    if (title.length < 5) {
+      errors.title = 'Event title must be at least 5 characters.'
+    } else {
+      updates.title = title
+    }
+  }
+
+  if (!partial || hasAnyKey(payload, ['eventType', 'type', 'category'])) {
+    const eventType = String(
+      payload.eventType ?? payload.type ?? payload.category ?? ''
+    ).trim()
+    if (!eventType) {
+      errors.eventType = 'Event type is required.'
+    } else {
+      updates.eventType = eventType
+    }
+  }
+
+  if (!partial || hasAnyKey(payload, ['eventDate', 'date'])) {
+    const rawDate = payload.eventDate ?? payload.date
+    const eventDate = parseEventDate(rawDate)
+    if (!eventDate) {
+      errors.eventDate = 'A valid event date is required.'
+    } else if (eventDate.getTime() <= Date.now()) {
+      errors.eventDate = 'Event date must be in the future.'
+    } else {
+      updates.eventDate = eventDate
+    }
+  }
+
+  if (!partial || hasAnyKey(payload, ['location', 'venue'])) {
+    const location = String(payload.location ?? payload.venue ?? '').trim()
+    if (!location) {
+      errors.location = 'Location / venue is required.'
+    } else {
+      updates.location = location
+    }
+  }
+
+  if (!partial || hasAnyKey(payload, ['thumbnailUrl', 'thumbnail', 'imageUrl', 'image'])) {
+    const thumbnailUrl = String(
+      payload.thumbnailUrl ?? payload.thumbnail ?? payload.imageUrl ?? payload.image ?? ''
+    ).trim()
+    if (!thumbnailUrl || !isValidHttpUrl(thumbnailUrl)) {
+      errors.thumbnailUrl = 'A valid http(s) thumbnail image URL is required.'
+    } else {
+      updates.thumbnailUrl = thumbnailUrl
+    }
+  }
+
+  if (!partial || hasAnyKey(payload, ['description', 'eventDescription'])) {
+    const description = String(
+      payload.description ?? payload.eventDescription ?? ''
+    ).trim()
+    if (description.length < 20) {
+      errors.description = 'Event description must be at least 20 characters.'
+    } else if (description.length > 1500) {
+      errors.description = 'Event description cannot exceed 1500 characters.'
+    } else {
+      updates.description = description
+    }
+  }
+
+  if (
+    hasAnyKey(payload, ['creatorName', 'organizerName']) ||
+    hasAnyKey(organizer, ['name'])
+  ) {
+    const creatorName = String(
+      payload.creatorName ?? payload.organizerName ?? organizer.name ?? ''
+    ).trim()
+    updates.creatorName = creatorName || null
+  }
+
+  if (
+    hasAnyKey(payload, ['creatorPhoto', 'creatorImage', 'organizerPhoto', 'organizerImage']) ||
+    hasAnyKey(organizer, ['photo', 'image'])
+  ) {
+    const creatorPhoto = String(
+      payload.creatorPhoto ??
+        payload.creatorImage ??
+        payload.organizerPhoto ??
+        payload.organizerImage ??
+        organizer.photo ??
+        organizer.image ??
+        ''
+    ).trim()
+    updates.creatorPhoto = creatorPhoto || null
+  }
+
+  if (Object.keys(errors).length > 0) {
+    return { errors }
+  }
+
+  if (Object.keys(updates).length === 0) {
+    return { empty: true }
+  }
+
+  updates.updatedAt = new Date()
+  return { updates }
+}
+
 function escapeRegex (value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
@@ -265,7 +412,7 @@ app.get('/events', async (req, res) => {
 app.get('/events/:id', async (req, res) => {
   try {
     const { id } = req.params
-    if (!/^[a-fA-F0-9]{24}$/.test(id) || !ObjectId.isValid(id)) {
+    if (!isValidObjectId(id)) {
       return res.status(400).json({
         success: false,
         message: 'Invalid event ID'
@@ -294,6 +441,100 @@ app.get('/events/:id', async (req, res) => {
     })
   }
 })
+
+async function handleUpdateEvent (req, res, { partial }) {
+  try {
+    const { id } = req.params
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid event ID'
+      })
+    }
+
+    const requester = extractRequesterEmail(req.body, req.query)
+    const { updates, errors, empty } = validateAndNormalizeEventUpdate(req.body, {
+      partial
+    })
+
+    if (requester.provided && (!requester.email || !EMAIL_REGEX.test(requester.email))) {
+      return res.status(400).json({
+        success: false,
+        message: 'Validation failed',
+        errors: {
+          ...(errors || {}),
+          creatorEmail: 'A valid creator email is required.'
+        }
+      })
+    }
+
+    if (errors) {
+      return res.status(400).json({
+        success: false,
+        message: 'Validation failed',
+        errors
+      })
+    }
+
+    if (empty) {
+      return res.status(400).json({
+        success: false,
+        message: 'At least one updatable event field is required.'
+      })
+    }
+
+    const objectId = new ObjectId(id)
+    const eventsCollection = await getEventsCollection()
+    const existingEvent = await eventsCollection.findOne({ _id: objectId })
+
+    if (!existingEvent) {
+      return res.status(404).json({
+        success: false,
+        message: 'Event not found'
+      })
+    }
+
+    if (requester.provided && existingEvent.creatorEmail !== requester.email) {
+      return res.status(403).json({
+        success: false,
+        message: 'You are not authorized to update this event'
+      })
+    }
+
+    const updateFilter = requester.provided
+      ? { _id: objectId, creatorEmail: requester.email }
+      : { _id: objectId }
+
+    const updatedEvent = await eventsCollection.findOneAndUpdate(
+      updateFilter,
+      { $set: updates },
+      { returnDocument: 'after' }
+    )
+
+    if (!updatedEvent) {
+      return res.status(404).json({
+        success: false,
+        message: 'Event not found'
+      })
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Event updated successfully',
+      modifiedCount: 1,
+      event: updatedEvent
+    })
+  } catch (err) {
+    console.error('Error updating event:', err)
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to update event'
+    })
+  }
+}
+
+app.put('/events/:id', (req, res) => handleUpdateEvent(req, res, { partial: false }))
+app.patch('/events/:id', (req, res) => handleUpdateEvent(req, res, { partial: true }))
 
 app.post('/events', async (req, res) => {
   try {
