@@ -536,6 +536,73 @@ async function handleUpdateEvent (req, res, { partial }) {
 app.put('/events/:id', (req, res) => handleUpdateEvent(req, res, { partial: false }))
 app.patch('/events/:id', (req, res) => handleUpdateEvent(req, res, { partial: true }))
 
+app.delete('/events/:id', async (req, res) => {
+  try {
+    const { id } = req.params
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid event ID'
+      })
+    }
+
+    const requester = extractRequesterEmail(req.body, req.query)
+    if (requester.provided && (!requester.email || !EMAIL_REGEX.test(requester.email))) {
+      return res.status(400).json({
+        success: false,
+        message: 'Validation failed',
+        errors: {
+          creatorEmail: 'A valid creator email is required.'
+        }
+      })
+    }
+
+    const objectId = new ObjectId(id)
+    const eventsCollection = await getEventsCollection()
+    const existingEvent = await eventsCollection.findOne({ _id: objectId })
+
+    if (!existingEvent) {
+      return res.status(404).json({
+        success: false,
+        message: 'Event not found'
+      })
+    }
+
+    if (requester.provided && existingEvent.creatorEmail !== requester.email) {
+      return res.status(403).json({
+        success: false,
+        message: 'You are not authorized to delete this event'
+      })
+    }
+
+    const deleteFilter = requester.provided
+      ? { _id: objectId, creatorEmail: requester.email }
+      : { _id: objectId }
+
+    const result = await eventsCollection.deleteOne(deleteFilter)
+
+    if (result.deletedCount === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'Event not found'
+      })
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Event deleted successfully',
+      deletedCount: result.deletedCount,
+      deletedId: id
+    })
+  } catch (err) {
+    console.error('Error deleting event:', err)
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to delete event'
+    })
+  }
+})
+
 app.post('/events', async (req, res) => {
   try {
     const { event, errors } = validateAndNormalizeEvent(req.body)
