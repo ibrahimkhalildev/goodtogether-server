@@ -14,7 +14,12 @@ const VALID_JOIN_ROLES = new Set(['Volunteer', 'Donor', 'Support'])
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
 const DEFAULT_CLIENT_URL = 'https://goodtogether-uppercodes.vercel.app'
+const DEFAULT_SERVER_URL = 'https://goodtogether-server.vercel.app'
 const CLIENT_URL = (process.env.CLIENT_URL || DEFAULT_CLIENT_URL).replace(
+  /\/+$/,
+  ''
+)
+const SERVER_URL = (process.env.SERVER_URL || DEFAULT_SERVER_URL).replace(
   /\/+$/,
   ''
 )
@@ -27,6 +32,22 @@ const ALLOWED_JWT_ISSUERS = Array.from(
       'http://localhost:3000',
       ...(process.env.JWT_ISSUERS
         ? process.env.JWT_ISSUERS.split(',').map(v =>
+            v.trim().replace(/\/+$/, '')
+          )
+        : [])
+    ].filter(Boolean)
+  )
+)
+
+const ALLOWED_JWT_AUDIENCES = Array.from(
+  new Set(
+    [
+      ...ALLOWED_JWT_ISSUERS,
+      SERVER_URL,
+      DEFAULT_SERVER_URL,
+      'http://localhost:5000',
+      ...(process.env.JWT_AUDIENCES
+        ? process.env.JWT_AUDIENCES.split(',').map(v =>
             v.trim().replace(/\/+$/, '')
           )
         : [])
@@ -187,7 +208,8 @@ function getRemoteJwks () {
 
 async function verifyJwtWithFallback (token) {
   const verifyOptions = {
-    issuer: ALLOWED_JWT_ISSUERS
+    issuer: ALLOWED_JWT_ISSUERS,
+    audience: ALLOWED_JWT_AUDIENCES
   }
 
   // 1. Primary: verify against MongoDB `jwks` collection (works for both localhost & Vercel).
@@ -681,7 +703,9 @@ function buildEventsFilter (query = {}) {
 
   const upcoming = getQueryString(query.upcoming).toLowerCase()
   if (upcoming === 'true') {
-    filter.eventDate = { $gte: new Date() }
+    // Keep drives visible through their scheduled calendar day across timezones
+    // (consistent with isEventJoinClosed() and client-side upcoming filters).
+    filter.eventDate = { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) }
   }
 
   return filter
@@ -779,7 +803,19 @@ app.get('/events/:id/participants', async (req, res) => {
 
     const joinedCollection = await getJoinedEventsCollection()
     const participants = await joinedCollection
-      .find({ eventId: id })
+      .find(
+        { eventId: id },
+        {
+          projection: {
+            _id: 1,
+            eventId: 1,
+            userName: 1,
+            userPhotoURL: 1,
+            role: 1,
+            joinedAt: 1
+          }
+        }
+      )
       .sort({ joinedAt: -1 })
       .toArray()
 
@@ -1301,6 +1337,13 @@ app.get('/joined-events', verifyBetterAuthJwt, async (req, res) => {
 
 app.get('/', (req, res) => {
   res.send('Welcome to the GoodTogether Project Server!')
+})
+
+app.use((req, res) => {
+  return res.status(404).json({
+    success: false,
+    message: 'Route not found'
+  })
 })
 
 app.use((err, req, res, next) => {
